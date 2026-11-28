@@ -1,4 +1,5 @@
 from argparse import ArgumentParser
+from dataclasses import asdict
 from json import dumps
 from pathlib import Path
 import sys
@@ -8,8 +9,12 @@ from .change_evidence.contracts import Windows
 from .furnace_orders.service import inspect_path, isolation_counts
 from .assay_bridge.contracts import Scenario
 from .transition_bins.service import history, latest, manifest, publish
-from .process import load_path, preview
+from .process import load_path, prepare_batch, preview
 from .comparison import inspect_tradeoff
+from .sample_roster.contracts import Receipt
+from .sample_roster.service import (freeze_roster, plan_roster, publish_roster,
+                                    published_payload, roster_input_from_batch)
+from .sample_roster.storage import RosterArchive
 
 
 def parser() -> ArgumentParser:
@@ -37,8 +42,34 @@ def parser() -> ArgumentParser:
     comparison.add_argument('--to-budget',type=int,required=True)
     comparison.add_argument('--reserve',type=int,default=0)
     comparison.add_argument('--region')
+    roster = commands.add_parser('roster',help='排当班分层取样单（含具体取样时点）')
+    roster.add_argument('--budget',type=int,default=DEFAULT_BUDGET)
+    roster.add_argument('--reserve',type=int,default=0)
+    roster.add_argument('--region')
+    roster.add_argument('--start',type=int,default=360)
+    roster.add_argument('--stop',type=int,default=1005)
+    roster.add_argument('--asof',type=int,default=126)
+    roster.add_argument('--handover',nargs='*',default=[],help='交班时未签样、需保留最晚取样的炉次号')
+    roster.add_argument('--publish',action='store_true',help='校验通过后冻结发布取样单')
+    roster.add_argument('--expected-revision',type=int,default=0)
+    roster_pub = commands.add_parser('roster-publish',help='发布已预览的分层取样单')
+    roster_pub.add_argument('--budget',type=int,default=DEFAULT_BUDGET)
+    roster_pub.add_argument('--reserve',type=int,default=0)
+    roster_pub.add_argument('--region')
+    roster_pub.add_argument('--start',type=int,default=360)
+    roster_pub.add_argument('--stop',type=int,default=1005)
+    roster_pub.add_argument('--asof',type=int,default=126)
+    roster_pub.add_argument('--handover',nargs='*',default=[])
+    roster_pub.add_argument('--expected-revision',type=int,required=True)
+    sign = commands.add_parser('roster-sign',help='对已发布取样单的某个时点签样（只追加）')
+    sign.add_argument('--revision',type=int,required=True)
+    sign.add_argument('--key',required=True)
+    sign.add_argument('--seq',type=int,required=True)
+    sign.add_argument('--received-day',type=int,required=True)
     ledger = commands.add_parser('ledger',help='读取已发布版本')
     ledger.add_argument('--latest',action='store_true')
+    roster_ledger = commands.add_parser('roster-ledger',help='读取已发布分层取样单')
+    roster_ledger.add_argument('--revision',type=int)
     return cli
 
 
@@ -55,6 +86,42 @@ def run(argv=None) -> int:
             return 0
         if args.command=='ledger':
             print(as_json(latest(args.store) if args.latest else history(args.store)))
+            return 0
+        if args.command=='roster-ledger':
+            archive = RosterArchive(args.store)
+            if args.revision is None:
+                print(as_json({'items':archive.history()}))
+            else:
+                print(as_json({'revision':args.revision,'result':published_payload(args.store,args.revision),
+                               'receipts':[asdict(r) for r in archive.receipts(args.revision)]}))
+            return 0
+        if args.command=='roster-sign':
+            archive = RosterArchive(args.store)
+            payload = published_payload(args.store,args.revision)
+            if payload is None:
+                raise ValueError('找不到已发布取样单')
+            order = next((item for item in payload['orders'] if item['key']==args.key),None)
+            if order is None:
+                raise ValueError('该炉次不在已发布取样单内')
+            point = next((p for p in order['points'] if p['seq']==args.seq),None)
+            if point is None:
+                raise ValueError('该序号取样点不在已发布时点内，禁止改点或补点')
+            archive.sign(args.revision,Receipt(args.key,args.seq,point['at'],args.received_day))
+            print(as_json({'revision':args.revision,'key':args.key,'seq':args.seq,
+                           'at':point['at'],'received_day':args.received_day}))
+            return 0
+        if args.command in ('roster','roster-publish'):
+            batch = prepare_batch(load_path(args.source),Windows(asof=args.asof))
+            scenario = Scenario(args.budget,args.reserve,args.region,args.start,args.stop)
+            roster = plan_roster(batch.fitted.estimator,batch.report.dataset_hash,batch.fitted.signature,
+                                 scenario,roster_input_from_batch(batch),
+                                 handover_keys=frozenset(args.handover))
+            identifier,payload = freeze_roster(roster)
+            if args.command=='roster' and not args.publish:
+                print(as_json({'id':identifier,'plan':payload}))
+                return 0
+            result = publish_roster(args.store,roster,args.expected_revision)
+            print(as_json(result))
             return 0
         if args.command=='compare':
             original = Scenario(args.from_budget,args.reserve,args.region)

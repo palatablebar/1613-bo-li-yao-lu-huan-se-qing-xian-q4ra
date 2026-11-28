@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from pathlib import Path
 from os import getenv
 
@@ -12,7 +13,13 @@ from .furnace_orders.service import MAX_BYTES, inspect_feed, isolation_counts
 from .assay_bridge.contracts import Disposition, Scenario
 from .transition_bins.contracts import PublicationBlocked, StalePublication
 from .transition_bins.service import from_archive, history, latest, manifest, publish
-from .process import load_path, preview
+from .sample_roster.contracts import Receipt
+from .sample_roster.service import (freeze_roster, plan_roster, publish_roster,
+                                    published_payload, roster_input_from_batch)
+from .sample_roster.storage import (RosterArchive, PointNotPlanned, ReceiptClosed,
+                                    StaleRoster, UnknownOrder, UnknownRoster)
+from .change_evidence.contracts import Windows
+from .process import load_path, prepare_batch, preview
 from .comparison import inspect_tradeoff
 
 
@@ -39,6 +46,20 @@ class Release(BaseModel):
     expected_revision: int = Field(ge=0,strict=True)
     id: str = Field(pattern=r'^[0-9a-f]{64}$')
     scenario: WhatIf
+
+
+class RosterRelease(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    expected_revision: int = Field(ge=0,strict=True)
+    scenario: WhatIf
+    handover_keys: list[str] = Field(default_factory=list, max_length=500)
+
+
+class SignSample(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    key: str = Field(min_length=1,max_length=48)
+    seq: int = Field(ge=1,le=64,strict=True)
+    received_day: int = Field(ge=1,le=50000,strict=True)
 
 
 def application(feed: Path | None = None, directory: Path | None = None) -> FastAPI:
@@ -172,6 +193,73 @@ def application(feed: Path | None = None, directory: Path | None = None) -> Fast
         except ValueError as error:
             raise HTTPException(422,str(error)) from error
         return csv_response(plan.payload)
+
+    @app.get('/api/roster',tags=['分层取样单'])
+    def roster_preview(budget: int = Query(DEFAULT_BUDGET,ge=0,le=10000),
+                       reserve: int = Query(0,ge=0,le=10000),
+                       region: str | None = Query(None,max_length=28),
+                       start: int = Query(360,ge=0,le=1439),
+                       stop: int = Query(1005,gt=0,le=1440)):
+        scenario = Scenario(budget, reserve, region, start, stop)
+        batch = prepare_batch(app.state.content, Windows())
+        roster = plan_roster(batch.fitted.estimator, batch.report.dataset_hash,
+                             batch.fitted.signature, scenario,
+                             roster_input_from_batch(batch))
+        identifier, payload = freeze_roster(roster)
+        head = RosterArchive(store).head_revision()
+        return {'id': identifier, 'revision': head, 'result': payload}
+
+    @app.post('/api/roster',tags=['分层取样单'])
+    def roster_plan(body: RosterRelease):
+        try:
+            batch = prepare_batch(app.state.content, Windows())
+            roster = plan_roster(batch.fitted.estimator, batch.report.dataset_hash,
+                                 batch.fitted.signature, body.scenario.scenario(),
+                                 roster_input_from_batch(batch),
+                                 handover_keys=frozenset(body.handover_keys))
+            return publish_roster(store, roster, body.expected_revision)
+        except StaleRoster as error:
+            raise HTTPException(409, {'reason': str(error), 'expected': error.expected,
+                                      'current': error.actual}) from error
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    @app.get('/api/roster/ledger',tags=['分层取样单'])
+    def roster_ledger(limit: int = Query(30,ge=1,le=200)):
+        return {'items': RosterArchive(store).history(limit)}
+
+    @app.get('/api/roster/ledger/{revision}',tags=['分层取样单'])
+    def roster_revision(revision: int):
+        payload = published_payload(store, revision)
+        if payload is None:
+            raise HTTPException(404,'找不到已发布取样单')
+        receipts = RosterArchive(store).receipts(revision)
+        return {'revision': revision, 'result': payload,
+                'receipts': [asdict(r) for r in receipts]}
+
+    @app.post('/api/roster/ledger/{revision}/sign',tags=['分层取样单'],status_code=201)
+    def roster_sign(revision: int, body: SignSample):
+        archive = RosterArchive(store)
+        payload = published_payload(store, revision)
+        if payload is None:
+            raise HTTPException(404,'找不到已发布取样单')
+        order = next((item for item in payload['orders'] if item['key'] == body.key), None)
+        if order is None:
+            raise HTTPException(404,'该炉次不在已发布取样单内')
+        point = next((p for p in order['points'] if p['seq'] == body.seq), None)
+        if point is None:
+            raise HTTPException(422,'该序号取样点不在已发布时点内，禁止改点或补点')
+        receipt = Receipt(body.key, body.seq, point['at'], body.received_day)
+        try:
+            archive.sign(revision, receipt)
+        except ReceiptClosed as error:
+            raise HTTPException(409, str(error)) from error
+        except PointNotPlanned as error:
+            raise HTTPException(422, str(error)) from error
+        except (UnknownRoster, UnknownOrder) as error:
+            raise HTTPException(404,'找不到已发布取样单') from error
+        return {'revision': revision, 'key': receipt.key, 'seq': receipt.seq,
+                'at': receipt.at, 'received_day': receipt.received_day}
 
     return app
 

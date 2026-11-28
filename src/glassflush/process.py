@@ -17,6 +17,7 @@ from .assay_bridge.contracts import Candidate, Scenario
 from .assay_bridge.service import allocate, draft
 from .transition_bins.service import decision_line, freeze
 from .transition_bins.briefing import summarize, tally
+from .sample_roster.service import plan_roster, roster_input_from_batch, roster_wire
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +76,9 @@ def preview(content: bytes, scenario: Scenario, windows: Windows = Windows()):
     if scenario.region and scenario.region not in batch.shift.by_region:
         raise ValueError('所选片区在当班批次中没有单据')
     schedule = allocate(batch.candidates,scenario)
+    roster = plan_roster(batch.fitted.estimator, batch.report.dataset_hash,
+                         batch.fitted.signature, scenario,
+                         roster_input_from_batch(batch))
     report = batch.report
     isolated = [asdict(row) for row in report.rejected]
     decisions = [decision_line(row) for row in schedule.rows]
@@ -93,6 +97,7 @@ def preview(content: bytes, scenario: Scenario, windows: Windows = Windows()):
                'ledger':{'booked_units':schedule.used,'free_units':schedule.left,'reserved_units':schedule.protected,
                          'by_region':schedule.by_region,'by_resource':schedule.by_resource,'status_counts':counts},
                'decisions':decisions, 'cohorts':temporal_report(batch.vintage), 'model':model,
+               'sample_roster':roster_wire(roster),
                'replay':batch.replay.report(),'holdout_points':baseline_rows(batch), 'drift':shift,
                'intake':{**report.counts(),'isolation_reasons':isolation_counts(report),'rejected':isolated[:100]},
                'features':profile_evidence(batch.profile), 'signal_support':signal_support,
